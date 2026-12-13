@@ -1,5 +1,8 @@
 build/
 hpo/_C*.so
+# opencl/libhpo_cl.so
+# opencl/kernels_embedded.h
+# intv/_C*.so
 __pycache__/
 .pytest_cache/
 *.pyc

@@ -20,6 +20,9 @@
   CUPTI（`torch.profiler`）采集**冷 L2、单次 launch 的 kernel 纯时长**，等价于 ncu 的
   `gpu__time_duration` + `dram__throughput` 口径；`benchmarks/profile.sh` 给出了在
   有权限机器上的 ncu 命令与指标解读。
+- 另提供一套 **OpenCL 实现**（`opencl/`，同样 6 个算子、3 种 dtype），204 项测试在本机
+  通过。本机 WSL2 只有 Mesa llvmpipe（CPU）OpenCL 可用，所以 GPU 性能待原生
+  NVIDIA 机器补测；详见 §10 与 `opencl/README.md`。
 
 ## 1. 目录结构
 
@@ -38,9 +41,16 @@
 │   └── bindings.cpp          # pybind11 + torch 封装（empty_like、stream、dtype 检查）
 ├── hpo/__init__.py           # Python API + LayerNorm / RMSNorm nn.Module
 ├── tests/                    # test_elementwise / test_norm / test_softmax
+├── opencl/                   # OpenCL 后端（同一组算子，见 opencl/README.md）
+│   ├── kernels/*.cl          # common / elementwise / layernorm / rmsnorm / softmax
+│   ├── hpo_cl.h, hpo_cl.cpp  # C ABI host 层（设备、程序缓存、分派、event profiling）
+│   ├── hpo_cl.py             # ctypes 前端（torch <-> cl_mem）
+│   ├── build.sh              # 生成 libhpo_cl.so
+│   └── setup_cpu_runtime.sh  # 仅 WSL2：本地 Mesa/llvmpipe 测试运行时（免 root）
 └── benchmarks/
     ├── bench.py              # CUDA Graph 稳态吞吐 + torch 对比（results.md）
     ├── kernel_times.py       # CUPTI 冷 L2 单次 kernel 时长（kernel_times.md）
+    ├── bench_opencl.py       # OpenCL event profiling 内核时长
     ├── profile.sh            # ncu 脚本
     ├── results.md            # 生成结果（吞吐法）
     └── kernel_times.md       # 生成结果（冷启动法，文档主表来源）
@@ -301,3 +311,32 @@ $PY benchmarks/bench.py --markdown benchmarks/results.md
 4. 未做 fp8 / int8；当前是纯 CUDA core memory-bound 实现，tensor core 与本题无关
    （matmul / pageattention 属于 README 的后续项目）。
 5. 可把 `benchmarks/bench.py` 的 graph 稳态测量扩展成 CI 门禁（性能回归检测）。
+
+## 10. OpenCL 后端（同一组算子的第二个实现）
+
+`opencl/` 下实现了与 CUDA 版对应的 `add / mul / silu / layernorm / rmsnorm /
+softmax`，fp32/fp16/bf16，shape 分派策略、向量宽度、寄存器缓存思路与 CUDA 版一致：
+
+- kernel 用 `-DHPO_DTYPE/HPO_VEC/HPO_THREADS/HPO_VPT` 编译期特化，源码内嵌进
+  `libhpo_cl.so`（`gen_kernels.py`），不依赖运行时文件；
+- fp16/bf16 用手写位级转换（fp16 含 subnormal + RNE），**不依赖 `cl_khr_fp16`**；
+- 小行用「一个 workgroup 多行 + 分组归约」，常规行用「一行一个 workgroup + 每线程
+  缓存 ≤4 个 128-bit 向量」，超长行两遍扫描；归约用 `__local` + `barrier` 树；
+- host 层是纯 C ABI（`hpo_cl.h`），Python 通过 ctypes 调用；event profiling
+  可直接取纯 kernel 时间。
+
+验证状态：
+
+- `python -m pytest tests/test_opencl.py -q` → **204 passed**（本机 WSL2，Mesa
+  rusticl + llvmpipe CPU 设备）。测试矩阵与 CUDA 版相同（3 dtype × 全 shape 家族 ×
+  affine），参考值来自 PyTorch。
+- **为什么不是 GPU**：OpenCL 本身完全支持 N 卡（原生 Linux/Windows 的 NVIDIA
+  驱动自带 OpenCL 运行时），但 WSL2 只暴露 `/dev/dxg` 给 CUDA，NVIDIA 的 Linux
+  OpenCL ICD 枚举不到设备（实测 0 平台），Mesa 的 d3d12 后端也拿不到计算设备。
+  因此本机只能用 CPU 设备做正确性验证；GPU 性能需在原生机器上补测。
+- 性能脚本已就绪：`python benchmarks/bench_opencl.py [--full]`，用 OpenCL event
+  profiling 取冷 L2 的 kernel 时长（口径与 CUDA 侧的 CUPTI/ncu 一致），在原生
+  N 卡机器上会自动计算峰值带宽与利用率。本仓库不填造 GPU OpenCL 数字。
+
+详细设计、构建方式与 WSL2 本地运行时的搭法见 **`opencl/README.md`**。
+
